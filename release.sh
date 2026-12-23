@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build, check and publish the macOS arm64 binaries of compere, whisper and speaker.
+# Build, check and publish the macOS arm64 binaries of compere, whisper and speaker, and the review-notebook VS Code extension.
 #
-#   ./release.sh [compere|whisper|speaker|all] [--publish] [--version X.Y.Z]
+#   ./release.sh [compere|whisper|speaker|review-notebook|all] [--publish] [--version X.Y.Z]
 #
 # Without --publish nothing leaves this machine: it builds, checks and packs into ./dist and says what it
 # would upload. With --publish it creates one GitHub release per component, tagged <name>-v<version>
@@ -19,9 +19,9 @@ DIST="$HERE/dist"
 [ -z "${RELEASE_PROXY:-}" ] || export HTTPS_PROXY="$RELEASE_PROXY" HTTP_PROXY="$RELEASE_PROXY"
 export PATH="$HOME/.cargo/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/go/bin:$PATH"
 
-# component -> source directory (relative to $OSS) and branch the release must be built from
-src_dir() { case "$1" in compere) echo compere ;; whisper) echo whisper ;; speaker) echo TTS ;; esac; }
-src_branch() { case "$1" in compere) echo main ;; whisper) echo main ;; speaker) echo mistral.rs ;; esac; }
+# component -> source directory and branch the release must be built from
+src_dir() { case "$1" in compere) echo "$OSS/compere" ;; whisper) echo "$OSS/whisper" ;; speaker) echo "$OSS/TTS" ;; review-notebook) echo "${REVIEW_NOTEBOOK_SRC:-$OSS/../review-notebook}" ;; esac; }
+src_branch() { case "$1" in compere) echo main ;; whisper) echo main ;; speaker) echo mistral.rs ;; review-notebook) echo master ;; esac; }
 
 die() { echo "release: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -31,8 +31,8 @@ PUBLISH=0
 VERSION_OVERRIDE=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    compere | whisper | speaker) COMPONENTS+=("$1") ;;
-    all) COMPONENTS=(compere whisper speaker) ;;
+    compere | whisper | speaker | review-notebook) COMPONENTS+=("$1") ;;
+    all) COMPONENTS=(compere whisper speaker review-notebook) ;;
     --publish) PUBLISH=1 ;;
     --version) shift; VERSION_OVERRIDE="${1:-}"; [ -n "$VERSION_OVERRIDE" ] || die "--version needs a value" ;;
     -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ ${#COMPONENTS[@]} -gt 0 ] || COMPONENTS=(compere whisper speaker)
+[ ${#COMPONENTS[@]} -gt 0 ] || COMPONENTS=(compere whisper speaker review-notebook)
 if [ -n "$VERSION_OVERRIDE" ] && [ ${#COMPONENTS[@]} -ne 1 ]; then die "--version applies to one component"; fi
 
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this script builds macOS arm64 binaries and must run on an Apple Silicon Mac"
@@ -59,6 +59,7 @@ version_of() {
         die "compere has commits after $t; pass --version X.Y.Z for what this release is called"
       fi
       echo "${t#v}" ;;
+    review-notebook) sed -n 's/^  "version": "\(.*\)",$/\1/p' "$dir/package.json" | head -1 ;;
     *) sed -n 's/^version *= *"\(.*\)"/\1/p' "$dir/Cargo.toml" | head -1 ;;
   esac
 }
@@ -91,6 +92,31 @@ build() {
       (cd "$dir" && env "${envs[@]}" cargo build --release --locked)
       cp "$target/release/$c" "$out" ;;
   esac
+}
+
+# review-notebook is TypeScript: the extension (.vsix) and the scripts that check and drive a review, with the packages they need inside.
+# The scripts are source code, so what is published is searched for names that must not be public ($PRIVATE_NAMES, a grep pattern, may add some).
+pack_review_notebook() {
+  local dir="$1" version="$2" name="review-notebook-$2" stage="$DIST/.stage/review-notebook-$2" tree="$HERE/.build/review-notebook"
+  rm -rf "$stage" "$tree"; mkdir -p "$stage" "$tree"
+  git -C "$dir" archive HEAD | tar -xf - -C "$tree"
+  (cd "$tree" && bun install --frozen-lockfile >/dev/null 2>&1 && bun run typecheck >/dev/null 2>&1 && bun test >/dev/null 2>&1 && bun run package >/dev/null 2>&1) || die "review-notebook: its own checks fail"
+  cp -R "$tree/scripts" "$tree/src" "$tree/package.json" "$tree/bun.lock" "$tree/README.md" "$tree/LICENSE" "$stage/"
+  cp "$tree/review-notebook.vsix" "$stage/review-notebook.vsix"
+  (cd "$stage" && bun install --frozen-lockfile --production >/dev/null) || die "review-notebook: cannot install its packages"
+  local inside; inside="$(unzip -p "$stage/review-notebook.vsix" extension/package.json | sed -n 's/^  "version": "\(.*\)",$/\1/p')"
+  [ "$inside" = "$version" ] || die "review-notebook: the extension says $inside, not $version"
+  mkdir -p "$tree/vsix" && unzip -q "$stage/review-notebook.vsix" -d "$tree/vsix"
+  local found; found="$(grep -rlIiE "$HOME|/$(id -un)/|gho_[A-Za-z0-9]{20}|BEGIN [A-Z ]*PRIVATE KEY${PRIVATE_NAMES:+|$PRIVATE_NAMES}" "$stage" "$tree/vsix" --exclude-dir=node_modules || true)"
+  [ -z "$found" ] || die "review-notebook: these files hold something that must not be public: $found"
+  local script said
+  for script in drive preflight outline; do   # run without arguments they print their usage and exit 2
+    said="$(cd "$stage" && bun "scripts/$script.ts" 2>&1 || true)"
+    case "$said" in *usage*) ;; *) die "review-notebook: scripts/$script.ts does not run from the package: ${said:0:200}" ;; esac
+  done
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$DIST/.stage" -czf "$DIST/$name.tar.gz" "$name"
+  (cd "$DIST" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+  echo "$DIST/$name.tar.gz"
 }
 
 # Refuse a binary that would leak where it was built, or that is not what the page promises.
@@ -126,6 +152,24 @@ pack() {
 
 notes() {
   local c="$1" version="$2" dir="$3" sha="$4" asset="$5"
+  if [ "$c" = review-notebook ]; then
+    cat <<EOF
+review-notebook $version: the VS Code extension that plays a code, document or test review from notebooks, and the scripts that check and drive one.
+
+Built from commit \`$sha\`. Needs VS Code 1.90 or newer (Insiders is fine), [bun](https://bun.sh) for the scripts, git, and \`ffplay\` to play narration.
+
+Install:
+
+\`\`\`sh
+curl -fsSL -O https://github.com/$REPO/releases/download/$c-v$version/$asset
+curl -fsSL -O https://github.com/$REPO/releases/download/$c-v$version/$asset.sha256
+shasum -a 256 -c $asset.sha256
+mkdir -p ~/.local/share/review-notebook && tar -xzf $asset -C ~/.local/share/review-notebook --strip-components 1
+code --install-extension ~/.local/share/review-notebook/review-notebook.vsix --force     # or code-insiders
+\`\`\`
+EOF
+    return
+  fi
   cat <<EOF
 $c $version for macOS (Apple Silicon, arm64).
 
@@ -148,7 +192,7 @@ mkdir -p "$DIST" "$HERE/.build"
 rm -rf "$DIST/.stage"
 SUMMARY=()
 for c in "${COMPONENTS[@]}"; do
-  dir="$OSS/$(src_dir "$c")"
+  dir="$(cd "$(src_dir "$c")" 2>/dev/null && pwd)" || die "$c: no source at $(src_dir "$c")"
   say "$c: checking the source in $dir"
   check_source "$c" "$dir"
   version="$(version_of "$c" "$dir")"; [ -n "$version" ] || die "$c: cannot find a version"
@@ -161,10 +205,14 @@ for c in "${COMPONENTS[@]}"; do
     fi
   fi
   say "$c: building $version"
-  bin="$HERE/.build/$c.bin"; build "$c" "$dir" "$version" "$bin"
-  say "$c: verifying"
-  verify "$c" "$bin" "$version"
-  asset_path="$(pack "$c" "$dir" "$version" "$bin")"
+  if [ "$c" = review-notebook ]; then
+    asset_path="$(pack_review_notebook "$dir" "$version")"
+  else
+    bin="$HERE/.build/$c.bin"; build "$c" "$dir" "$version" "$bin"
+    say "$c: verifying"
+    verify "$c" "$bin" "$version"
+    asset_path="$(pack "$c" "$dir" "$version" "$bin")"
+  fi
   asset="$(basename "$asset_path")"
   sha="$(git -C "$dir" rev-parse --short HEAD)"
   if [ "$PUBLISH" = 1 ]; then
@@ -176,7 +224,7 @@ for c in "${COMPONENTS[@]}"; do
     until gh release view "$tag" -R "$REPO" >/dev/null 2>&1; do
       n=$((n + 1)); [ $n -le 4 ] || die "$tag: could not publish after 4 attempts (network?)"
       gh release create "$tag" "$asset_path" "$asset_path.sha256" -R "$REPO" \
-        --title "$c $version (macOS arm64)" --notes-file "$DIST/$tag.notes.md" --target main || sleep $((n * 5))
+        --title "$c $version$([ "$c" = review-notebook ] || echo " (macOS arm64)")" --notes-file "$DIST/$tag.notes.md" --target main || sleep $((n * 5))
     done
     have="$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name' | sort | tr '\n' ' ')"
     want="$(printf '%s\n' "$asset" "$asset.sha256" | sort | tr '\n' ' ')"
