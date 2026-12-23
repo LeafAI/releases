@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Build, check and publish the macOS arm64 binaries of compere, whisper and speaker, and the review-notebook VS Code extension.
+# Build, check and publish compere, whisper and speaker for macOS arm64 and Linux x86_64, the CosyVoice 3 programs
+# speaker needs on Linux, and the review-notebook VS Code extension.
 #
-#   ./release.sh [compere|whisper|speaker|review-notebook|all] [--publish] [--version X.Y.Z]
+#   ./release.sh [compere|whisper|speaker|cosyvoice|review-notebook|all] [--publish] [--version X.Y.Z]
+#                [--target darwin-arm64|linux-x86_64]
 #
 # Without --publish nothing leaves this machine: it builds, checks and packs into ./dist and says what it
 # would upload. With --publish it creates one GitHub release per component, tagged <name>-v<version>
 # (compere-v0.4.0, whisper-v0.1.0, ...), so each component is released and versioned on its own.
 #
 # Every binary is built with the build machine's paths removed and is refused if one is still inside.
-# A tag that already exists is never overwritten: bump the version instead.
+# A published file is never replaced: bump the version instead. A release that lacks a platform gets it added, when the
+# source is still at the commit the release was built from.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,30 +23,34 @@ DIST="$HERE/dist"
 export PATH="$HOME/.cargo/bin:$HOME/go/bin:/opt/homebrew/bin:/usr/local/go/bin:$PATH"
 
 # component -> source directory and branch the release must be built from
-src_dir() { case "$1" in compere) echo "$OSS/compere" ;; whisper) echo "$OSS/whisper" ;; speaker) echo "$OSS/TTS" ;; review-notebook) echo "${REVIEW_NOTEBOOK_SRC:-$OSS/../review-notebook}" ;; esac; }
-src_branch() { case "$1" in compere) echo main ;; whisper) echo main ;; speaker) echo mistral.rs ;; review-notebook) echo master ;; esac; }
+src_dir() { case "$1" in cosyvoice) echo "$HERE" ;; compere) echo "$OSS/compere" ;; whisper) echo "$OSS/whisper" ;; speaker) echo "$OSS/TTS" ;; review-notebook) echo "${REVIEW_NOTEBOOK_SRC:-$OSS/../review-notebook}" ;; esac; }
+src_branch() { case "$1" in cosyvoice) echo main ;; compere) echo main ;; whisper) echo main ;; speaker) echo mistral.rs ;; review-notebook) echo master ;; esac; }
 
 die() { echo "release: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
+. "$HERE/linux.sh"
+
 COMPONENTS=()
 PUBLISH=0
 VERSION_OVERRIDE=""
+TARGETS=(darwin-arm64 linux-x86_64)
 while [ $# -gt 0 ]; do
   case "$1" in
-    compere | whisper | speaker | review-notebook) COMPONENTS+=("$1") ;;
-    all) COMPONENTS=(compere whisper speaker review-notebook) ;;
+    compere | whisper | speaker | cosyvoice | review-notebook) COMPONENTS+=("$1") ;;
+    all) COMPONENTS=(compere whisper cosyvoice speaker review-notebook) ;;
+    --target) shift; case "${1:-}" in darwin-arm64 | linux-x86_64) TARGETS=("$1") ;; *) die "--target is darwin-arm64 or linux-x86_64" ;; esac ;;
     --publish) PUBLISH=1 ;;
     --version) shift; VERSION_OVERRIDE="${1:-}"; [ -n "$VERSION_OVERRIDE" ] || die "--version needs a value" ;;
-    -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h | --help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (try --help)" ;;
   esac
   shift
 done
-[ ${#COMPONENTS[@]} -gt 0 ] || COMPONENTS=(compere whisper speaker review-notebook)
+[ ${#COMPONENTS[@]} -gt 0 ] || COMPONENTS=(compere whisper cosyvoice speaker review-notebook)
 if [ -n "$VERSION_OVERRIDE" ] && [ ${#COMPONENTS[@]} -ne 1 ]; then die "--version applies to one component"; fi
 
-[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this script builds macOS arm64 binaries and must run on an Apple Silicon Mac"
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "this script must run on an Apple Silicon Mac"
 for tool in git shasum tar gh; do command -v "$tool" >/dev/null || die "$tool is required"; done
 
 # The version of a component: an explicit one, else Cargo.toml (Rust) or the newest v* tag (compere).
@@ -51,6 +58,7 @@ version_of() {
   local c="$1" dir="$2"
   if [ -n "$VERSION_OVERRIDE" ]; then echo "${VERSION_OVERRIDE#v}"; return; fi
   case "$c" in
+    cosyvoice) echo "$COSYVOICE_VERSION" ;;
     compere)
       local t; t="$(git -C "$dir" describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
       [ -n "$t" ] || die "compere has no v* tag; pass --version"
@@ -137,17 +145,55 @@ verify() {
   esac
 }
 
-pack() {
-  local c="$1" dir="$2" version="$3" bin="$4"
-  local name="$c-$version-darwin-arm64" stage="$DIST/.stage/$c-$version-darwin-arm64"
-  rm -rf "$stage"; mkdir -p "$stage"
-  cp "$bin" "$stage/$c"; chmod 755 "$stage/$c"
-  [ -f "$dir/LICENSE" ] && cp "$dir/LICENSE" "$stage/LICENSE"
-  # a reproducible tarball: fixed owner and no extended attributes
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$DIST/.stage" -czf "$DIST/$name.tar.gz" "$name" 2>/dev/null \
-    || COPYFILE_DISABLE=1 tar -C "$DIST/.stage" -czf "$DIST/$name.tar.gz" "$name"
+# archive <name> : the stage directory of that name as a reproducible tarball (no extended attributes) and its digest
+archive() {
+  local name="$1"
+  COPYFILE_DISABLE=1 tar --no-xattrs -C "$DIST/.stage" -czf "$DIST/$name.tar.gz" "$name"
   (cd "$DIST" && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
   echo "$DIST/$name.tar.gz"
+}
+
+# make_asset <component> <source> <version> <target> : builds, checks and packs; prints the tarball
+make_asset() {
+  local c="$1" dir="$2" version="$3" target="$4"
+  local name="$c-$version-$target" stage="$DIST/.stage/$c-$version-$target" bin="$HERE/.build/$c-$target.bin" f
+  rm -rf "$stage"; mkdir -p "$stage"
+  if [ "$c" = cosyvoice ]; then
+    build_linux_cosyvoice "$stage" >&2
+    for f in cosyvoice-cli cosyvoice-server "libcosyvoice.so.$version"; do verify_linux "$c" "$stage/$f"; done
+  else
+    case "$target:$c" in
+      linux-x86_64:compere)
+        (cd "$dir" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -buildvcs=false \
+          -ldflags "-s -w -X github.com/LeafAI/compere/internal/cli.Version=v$version" -o "$bin" .) >&2; verify_linux "$c" "$bin" ;;
+      linux-x86_64:*) build_linux_rust "$c" "$dir" "$bin" >&2; verify_linux "$c" "$bin" ;;
+      darwin-arm64:*) build "$c" "$dir" "$version" "$bin" >&2; verify "$c" "$bin" "$version" >&2 ;;
+    esac
+    cp "$bin" "$stage/$c"; chmod 755 "$stage/$c"
+    [ ! -f "$dir/LICENSE" ] || cp "$dir/LICENSE" "$stage/LICENSE"
+  fi
+  archive "$name"
+}
+
+# install_lines <component> <version> <target>
+install_lines() {
+  local c="$1" version="$2" asset="$1-$2-$3.tar.gz" base="https://github.com/$REPO/releases/download/$1-v$2"
+  printf '```sh\ncurl -fsSL -O %s/%s -O %s/%s.sha256\n' "$base" "$asset" "$base" "$asset"
+  case "$3" in darwin-arm64) printf 'shasum -a 256 -c %s.sha256\n' "$asset" ;; *) printf 'sha256sum -c %s.sha256\n' "$asset" ;; esac
+  if [ "$c" != cosyvoice ]; then printf 'tar -xzf %s && mkdir -p ~/.local/bin && install -m 755 %s/%s ~/.local/bin/%s\n' "$asset" "${asset%.tar.gz}" "$c" "$c"; fi
+  printf '```\n'
+}
+
+platform_notes() {
+  local c="$1" version="$2" target
+  shift 2
+  for target in "$@"; do
+    case "$target" in
+      darwin-arm64) printf '\n### macOS (Apple Silicon)\n\n' ;;
+      linux-x86_64) printf '\n### Linux x86_64 (glibc %s or newer)\n\n' "$LINUX_GLIBC" ;;
+    esac
+    install_lines "$c" "$version" "$target"
+  done
 }
 
 notes() {
@@ -170,22 +216,41 @@ code --install-extension ~/.local/share/review-notebook/review-notebook.vsix --f
 EOF
     return
   fi
-  cat <<EOF
-$c $version for macOS (Apple Silicon, arm64).
+  if [ "$c" = cosyvoice ]; then
+    cat <<EOF
+The programs \`speaker\` runs for the CosyVoice 3 voice on Linux x86_64. \`speaker models pull cosyvoice3\` downloads them by itself; there is nothing to install by hand.
 
-Built from \`$(git -C "$dir" remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#; s#\.git$##')\` at commit \`$sha\`, with the build machine's paths removed.
-
-Install:
-
-\`\`\`sh
-curl -fsSL -O https://github.com/$REPO/releases/download/$c-v$version/$asset
-curl -fsSL -O https://github.com/$REPO/releases/download/$c-v$version/$asset.sha256
-shasum -a 256 -c $asset.sha256
-tar -xzf $asset && install -m 755 ${asset%.tar.gz}/$c /usr/local/bin/$c
-\`\`\`
-
-The binary is not signed or notarized. A file fetched with \`curl\` is not quarantined, so macOS runs it; if you downloaded it in a browser, run \`xattr -d com.apple.quarantine $c\` first.
+Built from [cosyvoice.cpp](https://github.com/Lourdle/cosyvoice.cpp) $version (commit \`${COSYVOICE_COMMIT:0:7}\`, MIT) with ggml of llama.cpp $LLAMA_TAG, for glibc $LINUX_GLIBC, because the project's own Linux build needs a newer one. ONNX Runtime $ORT_VERSION is included; the licences are inside.
 EOF
+  else
+    printf '%s %s.\n\nBuilt from `%s` at commit `%s`, with the build machine'"'"'s paths removed.\n' "$c" "$version" \
+      "$(git -C "$dir" remote get-url origin | sed -E 's#^git@github.com:#https://github.com/#; s#\.git$##')" "$sha"
+  fi
+  shift 5; platform_notes "$c" "$version" "$@"
+  case " $* " in *darwin-arm64*) printf '\nThe macOS binary is not signed or notarized. A file fetched with `curl` is not quarantined; if you downloaded it in a browser, run `xattr -d com.apple.quarantine %s` first.\n' "$c" ;; esac
+}
+
+# publish <component> <version> <source> <commit> <targets...> -- <tarballs...> : creates the release, or adds what it lacks
+publish() {
+  local c="$1" version="$2" dir="$3" sha="$4" tag="$1-v$2" targets=() assets=() n=0
+  shift 4
+  while [ "$1" != -- ]; do targets+=("$1"); shift; done; shift
+  for n in "$@"; do assets+=("$n" "$n.sha256"); done
+  n=0
+  if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+    notes "$c" "$version" "$dir" "$sha" "" ${targets[@]+"${targets[@]}"} > "$DIST/$tag.notes.md"
+    # A network failure can happen after GitHub has already created the release, so every retry first asks whether it exists.
+    until gh release view "$tag" -R "$REPO" >/dev/null 2>&1; do
+      n=$((n + 1)); [ $n -le 4 ] || die "$tag: could not publish after 4 attempts (network?)"
+      gh release create "$tag" "${assets[@]}" -R "$REPO" --title "$c $version" --notes-file "$DIST/$tag.notes.md" --target main || sleep $((n * 5))
+    done
+  else
+    gh release upload "$tag" "${assets[@]}" -R "$REPO" || die "$tag: could not add the files"
+    { gh release view "$tag" -R "$REPO" --json body -q .body; platform_notes "$c" "$version" "${targets[@]}"; } > "$DIST/$tag.notes.md"
+    gh release edit "$tag" -R "$REPO" --title "$c $version" --notes-file "$DIST/$tag.notes.md" >/dev/null || die "$tag: could not update the notes"
+  fi
+  local have; have="$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name')"
+  for n in "${assets[@]}"; do grep -qxF "$(basename "$n")" <<<"$have" || die "$tag: $(basename "$n") is not in the release"; done
 }
 
 mkdir -p "$DIST" "$HERE/.build"
@@ -197,41 +262,41 @@ for c in "${COMPONENTS[@]}"; do
   check_source "$c" "$dir"
   version="$(version_of "$c" "$dir")"; [ -n "$version" ] || die "$c: cannot find a version"
   tag="$c-v$version"
-  if [ "$PUBLISH" = 1 ]; then
-    if out="$(gh release view "$tag" -R "$REPO" 2>&1)"; then
-      die "$tag already exists in $REPO; bump the version, a published release is never replaced"
-    elif ! printf '%s' "$out" | grep -qi "release not found"; then
-      die "cannot tell whether $tag exists ($out); check the network and try again"
-    fi
-  fi
-  say "$c: building $version"
-  if [ "$c" = review-notebook ]; then
-    asset_path="$(pack_review_notebook "$dir" "$version")"
-  else
-    bin="$HERE/.build/$c.bin"; build "$c" "$dir" "$version" "$bin"
-    say "$c: verifying"
-    verify "$c" "$bin" "$version"
-    asset_path="$(pack "$c" "$dir" "$version" "$bin")"
-  fi
-  asset="$(basename "$asset_path")"
   sha="$(git -C "$dir" rev-parse --short HEAD)"
+  case "$c" in cosyvoice) wanted=(linux-x86_64) ;; review-notebook) wanted=(any) ;; *) wanted=("${TARGETS[@]}") ;; esac
+  case "$c" in cosyvoice) case " ${TARGETS[*]} " in *linux-x86_64*) ;; *) continue ;; esac ;; esac
+  # what is already published stays as it is
+  if out="$(gh release view "$tag" -R "$REPO" --json assets,body 2>&1)"; then
+    todo=()
+    for target in "${wanted[@]}"; do
+      suffix="-$target"; [ "$target" != any ] || suffix=""
+      case "$out" in *"$c-$version$suffix.tar.gz\""*) say "$tag: $target is already published" ;; *) todo+=("$target") ;; esac
+    done
+    [ ${#todo[@]} -gt 0 ] || { SUMMARY+=("unchanged  $tag"); continue; }
+    [ "$c" = cosyvoice ] || case "$out" in *"$sha"*) ;; *) die "$tag was built from another commit than $sha; bump the version" ;; esac
+    wanted=("${todo[@]}")
+  elif ! printf '%s' "$out" | grep -qi "release not found"; then
+    die "cannot tell whether $tag exists ($out); check the network and try again"
+  fi
+  built=()
+  for target in "${wanted[@]}"; do
+    say "$c: building $version for $target"
+    if [ "$c" = review-notebook ]; then asset_path="$(set -e; pack_review_notebook "$dir" "$version")"  # bash 3.2 drops -e inside $( )
+    else asset_path="$(set -e; make_asset "$c" "$dir" "$version" "$target")"; fi
+    [ -f "$asset_path" ] || die "$c: nothing was built for $target"
+    built+=("$asset_path")
+  done
   if [ "$PUBLISH" = 1 ]; then
     say "$c: publishing $tag"
-    notes "$c" "$version" "$dir" "$sha" "$asset" > "$DIST/$tag.notes.md"
-    # A network failure can happen after GitHub has already created the release, so every retry first
-    # asks whether it exists: a release is created once, and a half-finished upload is completed, not redone.
-    n=0
-    until gh release view "$tag" -R "$REPO" >/dev/null 2>&1; do
-      n=$((n + 1)); [ $n -le 4 ] || die "$tag: could not publish after 4 attempts (network?)"
-      gh release create "$tag" "$asset_path" "$asset_path.sha256" -R "$REPO" \
-        --title "$c $version$([ "$c" = review-notebook ] || echo " (macOS arm64)")" --notes-file "$DIST/$tag.notes.md" --target main || sleep $((n * 5))
-    done
-    have="$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name' | sort | tr '\n' ' ')"
-    want="$(printf '%s\n' "$asset" "$asset.sha256" | sort | tr '\n' ' ')"
-    [ "$have" = "$want" ] || die "$tag: the release has [$have], expected [$want]; upload the missing file with gh release upload"
-    SUMMARY+=("published  $tag  $asset")
+    if [ "$c" = review-notebook ]; then
+      notes "$c" "$version" "$dir" "$sha" "$(basename "${built[0]}")" > "$DIST/$tag.notes.md"
+      gh release create "$tag" "${built[0]}" "${built[0]}.sha256" -R "$REPO" --title "$c $version" --notes-file "$DIST/$tag.notes.md" --target main || die "$tag: could not publish"
+    else
+      publish "$c" "$version" "$dir" "$sha" "${wanted[@]}" -- "${built[@]}"
+    fi
+    for asset_path in "${built[@]}"; do SUMMARY+=("published  $tag  $(basename "$asset_path")"); done
   else
-    SUMMARY+=("built      $tag  $asset  (dry run: nothing uploaded; add --publish)")
+    for asset_path in "${built[@]}"; do SUMMARY+=("built      $tag  $(basename "$asset_path")  (dry run: nothing uploaded; add --publish)"); done
   fi
 done
 rm -rf "$DIST/.stage"
