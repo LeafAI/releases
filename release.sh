@@ -202,7 +202,7 @@ notes() {
     cat <<EOF
 review-notebook $version: the VS Code extension that plays a code, document or test review from notebooks, and the scripts that check and drive one.
 
-Built from commit \`$sha\`. Needs VS Code 1.90 or newer (Insiders is fine), [bun](https://bun.sh) for the scripts, git, and \`ffplay\` to play narration.
+Built from commit \`$sha\`. Needs VS Code 1.90 or newer (Insiders is fine), [bun](https://bun.sh) for the scripts, git, and \`ffplay\` to play narration when the review is opened on the same machine (over SSH, in a container or in WSL the sound plays in the VS Code window, no \`ffplay\` needed).
 
 Install:
 
